@@ -227,7 +227,7 @@ static ImuStatus_t imu_init( void )
 
 
     // step 1
-    printf( "\r\n1) Read WHO_AM_I (register 0x75)\r\n" );
+    printf( "\r\nimu_init - 1) Read WHO_AM_I (register 0x75)\r\n" );
     SIM_TraceClear();
     ulStart = SIM_Micros();
     /* 1. read the WHO_AM_I register into ucId (same call as in part 1) */
@@ -298,7 +298,13 @@ static const char * prvName( ImuStatus_t eStatus )
 /*////////////////////////////////////////////////////////////////////////////*/
 void reset_IMU( void )
 {
-    printf( "IMU reset\r\n" );
+    static const bool RESET_IMU_FAILS = true;
+    if( false == RESET_IMU_FAILS ) {
+        SIM_SetFault( SIM_FAULT_NONE );
+        printf( "\treset_IMU - IMU is reset\r\n" );
+    } else {
+        printf( "\treset_IMU - FAILED IMU reset\r\n" );
+    }
     return;
 }
 
@@ -314,7 +320,7 @@ static void prvStep1Task( void * pvParameters )
     ( void ) pvParameters;
 
     // step 1
-    printf( "\r\n1) Read WHO_AM_I (register 0x75)\r\n" );
+    printf( "\r\nprvStep1Task - 1) Read WHO_AM_I (register 0x75)\r\n" );
     SIM_TraceClear();
     ulStart = SIM_Micros();
     eStatus = imu_read_reg( IMU_REG_WHO_AM_I, &ucId );
@@ -323,7 +329,7 @@ static void prvStep1Task( void * pvParameters )
     SIM_TracePrint();
 
     // step 2
-    printf( "\r\n2) Same read with the IMU unplugged\r\n" );
+    printf( "\r\nprvStep1Task - 2) Same read with the IMU unplugged\r\n" );
     SIM_SetFault( SIM_FAULT_UNPLUGGED ); // I'm guessing this makes believe the IMU is unplugged
     SIM_TraceClear(); // I don't know what this is supposed to do
     ulStart = SIM_Micros(); // this returns us after app started
@@ -338,7 +344,7 @@ static void prvStep1Task( void * pvParameters )
     SIM_TracePrint(); // this seems to return transaction to IMU
     SIM_SetFault( SIM_FAULT_NONE ); // Then set no fault
 
-    printf( "\r\n3) YOUR TURN: read 6 accelerometer bytes from 0x3B\r\n" );
+    printf( "\r\nprvStep1Task - 3) YOUR TURN: read 6 accelerometer bytes from 0x3B\r\n" );
     SIM_TraceClear();
     // imu_write_reg( IMU_REG_PWR_MGMT_1, 0 ); // IMU_REG_PWR_MGMT_1 is '0x6Bu'
     // eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
@@ -346,15 +352,31 @@ static void prvStep1Task( void * pvParameters )
     if( eStatus == IMU_OK )
         eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
     
-    printf( "   status=%s\r\n", prvName( eStatus ) );
+    printf( "   prvStep1Task - 3.1) status=%s\r\n", prvName( eStatus ) );
     SIM_TracePrint();
 
     TickType_t xWake = xTaskGetTickCount();
     static const int IMU_CYCLE_MS = 10;
+    static const int NUM_IMU_INIT_BEFORE_GIVE_UP = 2;
+    static const int NUM_BAD_SAMPLES_TO_TRIGGER_IMU_INIT = 4;
     int ii = 0;
     int count_bad = 0;
-
-    for( ii = 0; ii < 10; ii++ ) {
+    int reset_failed = 0;
+    /*
+        i = 0
+        i = 1
+        i = 2
+        i = 3   count_bad = 1
+        i = 4   count_bad = 2
+        i = 5   count_bad = 3
+        i = 6   count_bad = 4 - 1st reset - limit_sample_count set to 'ii + NUM_BAD_SAMPLES_TO_TRIGGER_IMU_INIT + 1', otherwise, 2nd reset attempt not possible.
+        i = 7   count_bad = 1
+        i = 8   count_bad = 2
+        i = 9   count_bad = 3
+        i = 10  count_bad = 4 - 1st reset
+    */
+    int limit_sample_count = 10;
+    for( ii = 0; ii < limit_sample_count; ii++ ) {
         if( ii == 3 )
             SIM_SetFault( SIM_FAULT_UNPLUGGED );
         eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
@@ -364,13 +386,22 @@ static void prvStep1Task( void * pvParameters )
             if( count_bad > 3 )
             {
                 reset_IMU();
-                eStatus = imu_init();
                 count_bad = 0;
+                reset_failed = reset_failed + 1;
+                if( limit_sample_count < ii + NUM_BAD_SAMPLES_TO_TRIGGER_IMU_INIT + 1 )
+                    limit_sample_count = ii + NUM_BAD_SAMPLES_TO_TRIGGER_IMU_INIT + 1;
+                eStatus = imu_init();
+                if( IMU_OK == eStatus )
+                    reset_failed = 0;
+                if( reset_failed == NUM_IMU_INIT_BEFORE_GIVE_UP ) {
+                    printf( "\tgiving up - IMU cannot be recovered!\r\n" );
+                    break;
+                }
             }
         } else {
             count_bad = 0;
         }
-        printf( "run %d/10 - status = %s\r\n", ii+1, prvName( eStatus ) );
+        printf( "prvStep1Task - 3.2 - run %d/%d - status = %s\r\n", ii+1, limit_sample_count, prvName( eStatus ) );
         vTaskDelayUntil( &xWake, pdMS_TO_TICKS( IMU_CYCLE_MS ) );
     }
 
