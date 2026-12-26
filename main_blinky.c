@@ -296,6 +296,14 @@ static const char * prvName( ImuStatus_t eStatus )
 
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
+void reset_IMU( void )
+{
+    printf( "IMU reset\r\n" );
+    return;
+}
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
 static void prvStep1Task( void * pvParameters )
 {
     uint8_t ucId = 0;
@@ -340,6 +348,32 @@ static void prvStep1Task( void * pvParameters )
     
     printf( "   status=%s\r\n", prvName( eStatus ) );
     SIM_TracePrint();
+
+    TickType_t xWake = xTaskGetTickCount();
+    static const int IMU_CYCLE_MS = 10;
+    int ii = 0;
+    int count_bad = 0;
+
+    for( ii = 0; ii < 10; ii++ ) {
+        if( ii == 3 )
+            SIM_SetFault( SIM_FAULT_UNPLUGGED );
+        eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
+        if( eStatus != IMU_OK ) {
+            count_bad = count_bad + 1;
+
+            if( count_bad > 3 )
+            {
+                reset_IMU();
+                eStatus = imu_init();
+                count_bad = 0;
+            }
+        } else {
+            count_bad = 0;
+        }
+        printf( "run %d/10 - status = %s\r\n", ii+1, prvName( eStatus ) );
+        vTaskDelayUntil( &xWake, pdMS_TO_TICKS( IMU_CYCLE_MS ) );
+    }
+
 
     vTaskDelete( NULL );
     return;
