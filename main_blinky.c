@@ -9,6 +9,7 @@
 
 #define I2C_TIMEOUT_US    1000
 
+
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
 typedef enum
@@ -16,8 +17,13 @@ typedef enum
     IMU_OK,
     IMU_ERR_NACK,       /* nobody answered: dead or unplugged */
     IMU_ERR_TIMEOUT,    /* the bus never finished: stuck */
+    IMU_ERR_ASLEEP,     /* The IMU is asleep */
     IMU_ERR_TODO        /* not written yet */
 } ImuStatus_t;
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static const char * prvName( ImuStatus_t eStatus );
 
 /* Wait for the current bus action to end, but never for ever. */
 /*////////////////////////////////////////////////////////////////////////////*/
@@ -134,7 +140,7 @@ static ImuStatus_t imu_read_regs( uint8_t ucReg, uint8_t * pucData, size_t xLen 
     // }
     if( eStatus == IMU_OK )
     {
-        int ii;
+        size_t ii;
         // int limit = 6;
         bool entry_to_I2C_RequestByte = true;
         for( ii = 0; ii < xLen; ii++ ) {
@@ -152,6 +158,127 @@ static ImuStatus_t imu_read_regs( uint8_t ucReg, uint8_t * pucData, size_t xLen 
     return eStatus;
 }
 
+/* You already have every piece you need in imu_read_reg(): copy its body,
+   remove what this call doesn't need, and send ucValue after ucReg.
+*/
+/* S | 0x68+W | A | 0x6b | A | 0x00 | A | P */
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static ImuStatus_t imu_write_reg( uint8_t ucReg, uint8_t ucValue )
+{
+    ( void )ucValue;
+    ImuStatus_t eStatus;
+    // Attention, a call is starting
+    I2C_Start();                                                /* S */
+    eStatus = i2c_wait();
+
+    // IMU, I want to write to you
+    if( eStatus == IMU_OK )
+    {
+        I2C_SendByte( ( IMU_I2C_ADDR << 1 ) | I2C_WRITE );      /* 0x68+W */
+        eStatus = i2c_wait(); // getting an ACk from the IMU
+    }
+
+    if( eStatus == IMU_OK )
+    {
+        I2C_SendByte( ucReg ); /* which register, here 0x6B */
+        eStatus = i2c_wait(); // getting ACK from IMU
+    }
+    if( eStatus == IMU_OK )
+    {
+        uint8_t valueZero = 0x00u;
+        I2C_SendByte( valueZero );
+        eStatus = i2c_wait(); // getting ACK from IMU
+    }
+    // if( eStatus == IMU_OK )
+    // {
+    //     I2C_Start();                                            /* Sr */
+    //     eStatus = i2c_wait();
+    // }
+
+    // if( eStatus == IMU_OK )
+    // {
+    //     I2C_SendByte( ( IMU_I2C_ADDR << 1 ) | I2C_READ );       /* 0x68+R */
+    //     eStatus = i2c_wait();
+    // }
+
+    // if( eStatus == IMU_OK )
+    // {
+    //     I2C_RequestByte( false );                               /* data, then our NACK: "last byte" */
+    //     eStatus = i2c_wait();
+    //     *pucValue = I2C_GetByte();
+    // }
+
+    I2C_Stop();                                                 /* P, even after an error */
+    ( void ) i2c_wait();
+    return eStatus;
+}
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static ImuStatus_t imu_init( void )
+{
+    uint8_t ucId = 0;
+    ImuStatus_t eStatus;
+
+
+    uint8_t ucRaw[ 6 ] = { 0 };
+    uint32_t        ulStart, ulTook;
+
+
+    // step 1
+    printf( "\r\n1) Read WHO_AM_I (register 0x75)\r\n" );
+    SIM_TraceClear();
+    ulStart = SIM_Micros();
+    /* 1. read the WHO_AM_I register into ucId (same call as in part 1) */
+    eStatus = imu_read_reg( IMU_REG_WHO_AM_I, &ucId );
+    if( eStatus == IMU_OK ) {
+        ulTook = SIM_ElapsedUs( ulStart );
+        printf( "   status=%s value=0x%02x time=%u us\r\n", prvName( eStatus ), ucId, ( unsigned ) ulTook );
+        SIM_TracePrint();
+        
+
+        ulStart = SIM_Micros();
+        /* 2. only if eStatus is IMU_OK: wake the IMU (same call as in part 3),
+            and keep its result in eStatus */
+        imu_write_reg( IMU_REG_PWR_MGMT_1, 0 ); // IMU_REG_PWR_MGMT_1 is '0x6Bu'
+        eStatus = imu_read_regs( IMU_REG_PWR_MGMT_1, &ucRaw[0], sizeof( uint8_t ) );
+        if( ucRaw[0] == 0x40 ) {
+            eStatus = IMU_ERR_ASLEEP;
+        }
+        return eStatus;
+
+        // if( IMU_ERR_NACK == eStatus ) {
+        //     int ii = 0;
+        //     /* start counting how many ms before detecting IMU unplugged or dead. */
+        //     int count_IMU_ERR_NACK = 1;
+        //     for( ii = 0; ii < 3; ii++ ) {
+        //         imu_write_reg( IMU_REG_PWR_MGMT_1, 0 ); // IMU_REG_PWR_MGMT_1 is '0x6Bu'
+        //         eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
+        //         if( eStatus == IMU_ERR_NACK ) {
+        //             count_IMU_ERR_NACK++;
+        //         } else {
+        //             return eStatus; /* We encountered IMU_ERR_NACK one time, but at least one of 3 other consecutive reads was good */
+        //         }
+        //     }
+        //     ulTook = SIM_ElapsedUs( ulStart );
+        //     if( 4 == count_IMU_ERR_NACK ) {
+        //         printf( "   status=%s after 4 consecutive read requests. IMU needs rstarting\r\n", prvName( eStatus ) );
+        //         return IMU_ERR_NACK;
+        //     }
+        // } else { /* Else, we never encountered IMU_ERR_NACK after reading IMU_REG_WHO_AM_I, so we return */
+        //     return eStatus;
+        // }
+        // return eStatus;
+    }
+    // else {
+    //     ulTook = SIM_ElapsedUs( ulStart );
+    //     printf( "   status=%s Could not even read WHO_AM_I time=%u us\r\n", prvName( eStatus ), ( unsigned ) ulTook );
+    //     return eStatus;
+    // }
+    return eStatus;
+}
+
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
 static const char * prvName( ImuStatus_t eStatus )
@@ -161,9 +288,10 @@ static const char * prvName( ImuStatus_t eStatus )
         case IMU_OK:          return "OK";
         case IMU_ERR_NACK:    return "NACK";
         case IMU_ERR_TIMEOUT: return "TIMEOUT";
+        case IMU_ERR_ASLEEP:  return "ASLEEP";
         default:              return "TODO";
     }
-    return;
+    return "TODO";
 }
 
 /*////////////////////////////////////////////////////////////////////////////*/
@@ -177,6 +305,7 @@ static void prvStep1Task( void * pvParameters )
 
     ( void ) pvParameters;
 
+    // step 1
     printf( "\r\n1) Read WHO_AM_I (register 0x75)\r\n" );
     SIM_TraceClear();
     ulStart = SIM_Micros();
@@ -185,19 +314,30 @@ static void prvStep1Task( void * pvParameters )
     printf( "   status=%s value=0x%02x time=%u us\r\n", prvName( eStatus ), ucId, ( unsigned ) ulTook );
     SIM_TracePrint();
 
+    // step 2
     printf( "\r\n2) Same read with the IMU unplugged\r\n" );
-    SIM_SetFault( SIM_FAULT_UNPLUGGED );
-    SIM_TraceClear();
-    ulStart = SIM_Micros();
-    eStatus = imu_read_reg( IMU_REG_WHO_AM_I, &ucId );
-    ulTook = SIM_ElapsedUs( ulStart );
+    SIM_SetFault( SIM_FAULT_UNPLUGGED ); // I'm guessing this makes believe the IMU is unplugged
+    SIM_TraceClear(); // I don't know what this is supposed to do
+    ulStart = SIM_Micros(); // this returns us after app started
+    // In step 2, we were not reading any register - changed below
+    // eStatus = imu_read_reg( IMU_REG_WHO_AM_I, &ucId );
+    eStatus = imu_init();
+    ulTook = SIM_ElapsedUs( ulStart ); // where are we now, in time, after sim started
+    if( IMU_OK != ulTook ) {
+        printf( "IMU needs reboot\n" );
+    }
     printf( "   status=%s time=%u us\r\n", prvName( eStatus ), ( unsigned ) ulTook );
-    SIM_TracePrint();
-    SIM_SetFault( SIM_FAULT_NONE );
+    SIM_TracePrint(); // this seems to return transaction to IMU
+    SIM_SetFault( SIM_FAULT_NONE ); // Then set no fault
 
     printf( "\r\n3) YOUR TURN: read 6 accelerometer bytes from 0x3B\r\n" );
     SIM_TraceClear();
-    eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
+    // imu_write_reg( IMU_REG_PWR_MGMT_1, 0 ); // IMU_REG_PWR_MGMT_1 is '0x6Bu'
+    // eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
+    eStatus = imu_init();
+    if( eStatus == IMU_OK )
+        eStatus = imu_read_regs( IMU_REG_ACCEL_X_H, ucRaw, sizeof( ucRaw ) );
+    
     printf( "   status=%s\r\n", prvName( eStatus ) );
     SIM_TracePrint();
 
