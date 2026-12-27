@@ -414,10 +414,34 @@ void SPI_DMA_IRQHandler( void )
     // if( spi_byte != 0x68u )
     //     return;
     
-    /* ring the doorbell: give xSpiDone, with the FromISR version */
+    /* 3. PIZZA - The delivery person rings	The ISR: xSemaphoreGiveFromISR() */
     xSemaphoreGiveFromISR( xSpiDone, &xWoken );
     portYIELD_FROM_ISR( xWoken );
 }
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static void imu_spi_read_accel_dma( uint8_t * pucRx )
+{
+    ImuStatus_t eStatus;
+    static uint8_t ucTx[ 7 ] = { 0 };
+
+    /* 1. put the question in ucTx[ 0 ]: read, starting at IMU_REG_ACCEL_X_H */
+    ucTx[ 0 ] = IMU_REG_ACCEL_X_H | IMU_SPI_READ;
+
+    /* 2. CS low */
+    SPI_Select(  );
+
+    /* 3. start the DMA: 7 bytes, ucTx goes out, pucRx is filled */
+    SPI_StartDma( (uint8_t*)ucTx, pucRx, 7 ); /* 1. PIZZA - You order	SPI_StartDma()*/
+    xSemaphoreTake( xSpiDone, portMAX_DELAY ); /* 2. PIZZA - You sleep until the doorbell rings	xSemaphoreTake( xSpiDone, ... ) */
+
+
+    /* 5. CS high */
+    SPI_Deselect(  );
+    return;
+}
+
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
 static void prvStep1Task( void * pvParameters )
@@ -428,10 +452,7 @@ static void prvStep1Task( void * pvParameters )
     uint32_t ulStart, ulTook;
 
     ( void ) pvParameters;
-    SIM_TraceClear();
-    uint8_t spi_byte = imu_spi_read_reg( IMU_REG_WHO_AM_I );
-    SIM_TracePrint();
-    printf( "spi_byte = %02x\r\n", (unsigned int)spi_byte );
+
 
     // step 1
     printf( "\r\nprvStep1Task - 1) Read WHO_AM_I (register 0x75)\r\n" );
@@ -526,9 +547,14 @@ static void prvStep1Task( void * pvParameters )
 
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
-void main_blinky( void )
+static void SpiTask( void * pvParameters )
 {
-    SIM_Init();
+    ( void ) pvParameters;
+    SIM_TraceClear();
+    uint8_t spi_byte = imu_spi_read_reg( IMU_REG_WHO_AM_I );
+    SIM_TracePrint();
+
+    printf( "spi_byte = %02x\r\n", (unsigned int)spi_byte );
 
     SIM_TraceClear();
     // bool bAwake = imu_spi_wake_up();
@@ -536,12 +562,30 @@ void main_blinky( void )
     bool bAwake = imu_spi_wake_up();
     printf( "after  = %02x\r\n", ( unsigned int ) imu_spi_read_reg( IMU_REG_PWR_MGMT_1 ) );
     SIM_TracePrint();
-    if( true == bAwake )
-        printf( "IMU is awake (from SPI)\r\n" );
-    else
-        printf( "IMU is sleeping (from SPI)\r\n" );
 
-    xTaskCreate( prvStep1Task, "STEP1", configMINIMAL_STACK_SIZE * 4, NULL, tskIDLE_PRIORITY + 2, NULL );
+    if( true == bAwake ) {
+        printf( "IMU is awake (from SPI)\r\n" );
+        uint8_t ucDma[ 7 ] = { 0 };
+        /* PIZZA - 4. You open the door and eat	Your task uses ucDma */
+        imu_spi_read_accel_dma( ucDma );
+        int i;
+        for( i = 1; i < 7; i++ )
+            printf( "ucDma[%d] = %02x\r\n", i, ( unsigned int ) ucDma[ i ] );
+    } else
+        printf( "IMU is sleeping (from SPI)\r\n" );
+    vTaskDelete( NULL );
+}
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+void main_blinky( void )
+{
+    SIM_Init();
+
+
+
+
+    xTaskCreate( SpiTask, "SPI_READ_IMU", configMINIMAL_STACK_SIZE * 4, NULL, tskIDLE_PRIORITY + 2, NULL );
     xSpiDone = xSemaphoreCreateBinary();
     configASSERT( xSpiDone != NULL );
     vTaskStartScheduler();

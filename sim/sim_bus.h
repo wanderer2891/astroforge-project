@@ -72,5 +72,5 @@ void     SIM_SetFault( SimFault_t eFault );
 #define IMU_REG_PWR_MGMT_1  0x6Bu   /* reset value 0x40 = asleep; write 0 to wake */
 #define IMU_REG_WHO_AM_I    0x75u   /* always reads 0x68 */
 #define IMU_SPI_READ        0x80u   /* SPI: set this bit in the register byte to read */
-
+#define IMU_SPI_WRITE       0x00u   /* SPI: set this bit in the register byte to write */
 #endif
