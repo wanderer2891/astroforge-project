@@ -6,9 +6,16 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "sim_bus.h"
+#include "semphr.h"
 
+
+/* We assume SPI is 100x faster than I2C */
 #define I2C_TIMEOUT_US    1000
+#define SPI_TIMEOUT_US    10
 
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static SemaphoreHandle_t xSpiDone;
 
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
@@ -41,6 +48,93 @@ static ImuStatus_t i2c_wait( void )
     }
 
     return ( I2C_Status() & I2C_NACK ) ? IMU_ERR_NACK : IMU_OK;
+}
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static ImuStatus_t ImuStatus_spi_wait( void )
+{
+    uint32_t ulStart = SIM_Micros();
+    while( SPI_Status() & SPI_BUSY ) {
+        if( SIM_ElapsedUs( ulStart) > SPI_TIMEOUT_US )
+            return IMU_ERR_TIMEOUT;
+    }
+    return ( SPI_Status() & SPI_BUSY ) ? IMU_ERR_NACK : IMU_OK;
+}
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static uint8_t imu_spi_read_reg( uint8_t ucReg )
+{
+    ImuStatus_t eStatus;
+
+    /* 1. CS low */
+    SPI_Select();
+
+    /* 2. send byte 1, then wait while SPI_Status() says SPI_BUSY */
+    SPI_SendByte( ucReg | IMU_SPI_READ );
+    eStatus = ImuStatus_spi_wait(  );
+    if( eStatus != IMU_OK ) {
+        return 0;
+    }
+
+    /* 3. send byte 2, then wait again */
+    SPI_SendByte( 0xFF );
+    eStatus = ImuStatus_spi_wait(  );
+    if( eStatus != IMU_OK ) {
+        return 0;
+    }
+
+    /* 4. take the received byte into ucValue */
+    uint8_t received = SPI_GetByte();
+
+    /* 5. CS high */
+    SPI_Deselect();
+
+    return received;
+}
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static ImuStatus_t imu_spi_write_reg( uint8_t ucReg, uint8_t ucValue )
+{
+    ImuStatus_t eStatus;
+    /* 1. CS low */
+    SPI_Select();
+
+    /* 2. send byte 1, then wait while SPI_Status() says SPI_BUSY */
+    SPI_SendByte( ucReg );
+    eStatus = ImuStatus_spi_wait(  );
+    if( eStatus != IMU_OK ) {
+        return eStatus;
+    }
+    /* 3. We received meaningless byte on MISO line */
+    SPI_GetByte();
+    SPI_SendByte( ucValue );
+    if( eStatus != IMU_OK ) {
+        return eStatus;
+    }
+    /* 4. We received meaningless byte on MISO line */
+    SPI_GetByte();
+
+    /* 5. CS high */
+    SPI_Deselect();
+    return eStatus;
+}
+
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
+static bool imu_spi_wake_up()
+{
+    ImuStatus_t eStatus;
+    uint8_t wakeUpValue = 0x00u;
+    eStatus = imu_spi_write_reg( IMU_REG_PWR_MGMT_1, wakeUpValue );
+    if( IMU_ERR_ASLEEP == eStatus )
+        return 0;
+    uint8_t statusValue = imu_spi_read_reg( IMU_REG_PWR_MGMT_1 | IMU_SPI_READ );
+    if( statusValue == 0x40 )
+        return false;
+    return true;
 }
 
 /* S | 0x68+W | A | reg | A | Sr | 0x68+R | A | [data] | N | P */
@@ -310,6 +404,22 @@ void reset_IMU( void )
 
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
+void SPI_DMA_IRQHandler( void )
+{
+    BaseType_t xWoken = pdFALSE;
+
+    /* There's no "take" and no reading in it: it only rings the bell.*/
+    // xSemaphoreTake( xSpiDone, portMAX_DELAY );
+    // uint8_t spi_byte = imu_spi_read_reg( IMU_REG_WHO_AM_I );
+    // if( spi_byte != 0x68u )
+    //     return;
+    
+    /* ring the doorbell: give xSpiDone, with the FromISR version */
+    xSemaphoreGiveFromISR( xSpiDone, &xWoken );
+    portYIELD_FROM_ISR( xWoken );
+}
+/*////////////////////////////////////////////////////////////////////////////*/
+/*////////////////////////////////////////////////////////////////////////////*/
 static void prvStep1Task( void * pvParameters )
 {
     uint8_t ucId = 0;
@@ -318,6 +428,10 @@ static void prvStep1Task( void * pvParameters )
     uint32_t ulStart, ulTook;
 
     ( void ) pvParameters;
+    SIM_TraceClear();
+    uint8_t spi_byte = imu_spi_read_reg( IMU_REG_WHO_AM_I );
+    SIM_TracePrint();
+    printf( "spi_byte = %02x\r\n", (unsigned int)spi_byte );
 
     // step 1
     printf( "\r\nprvStep1Task - 1) Read WHO_AM_I (register 0x75)\r\n" );
@@ -415,7 +529,21 @@ static void prvStep1Task( void * pvParameters )
 void main_blinky( void )
 {
     SIM_Init();
+
+    SIM_TraceClear();
+    // bool bAwake = imu_spi_wake_up();
+    printf( "before = %02x\r\n", ( unsigned int ) imu_spi_read_reg( IMU_REG_PWR_MGMT_1 ) );
+    bool bAwake = imu_spi_wake_up();
+    printf( "after  = %02x\r\n", ( unsigned int ) imu_spi_read_reg( IMU_REG_PWR_MGMT_1 ) );
+    SIM_TracePrint();
+    if( true == bAwake )
+        printf( "IMU is awake (from SPI)\r\n" );
+    else
+        printf( "IMU is sleeping (from SPI)\r\n" );
+
     xTaskCreate( prvStep1Task, "STEP1", configMINIMAL_STACK_SIZE * 4, NULL, tskIDLE_PRIORITY + 2, NULL );
+    xSpiDone = xSemaphoreCreateBinary();
+    configASSERT( xSpiDone != NULL );
     vTaskStartScheduler();
 
     for( ; ; )
