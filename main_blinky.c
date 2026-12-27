@@ -421,8 +421,18 @@ void SPI_DMA_IRQHandler( void )
 
 /*////////////////////////////////////////////////////////////////////////////*/
 /*////////////////////////////////////////////////////////////////////////////*/
-static void imu_spi_read_accel_dma( uint8_t * pucRx )
+static ImuStatus_t imu_spi_read_accel_dma( uint8_t * pucRx )
 {
+    /*
+        The 7 bytes take about 6 us.
+        The IMU is set to update every 10 ms, or 10,000 us.
+        So in theory, imu_spi_read_accel_dma could be executed 10,000 / 6 = 1666 times
+        We want one dma read to take up to 80% of 10,000 us. leaving 2,000 us
+        (2 ms) of breating between dma access.
+        So we impose imu_spi_read_accel_dma to execute within 8,000 us, or 8 ms.
+
+    */
+    int timeOutMs = 8;
     ImuStatus_t eStatus;
     static uint8_t ucTx[ 7 ] = { 0 };
 
@@ -434,12 +444,16 @@ static void imu_spi_read_accel_dma( uint8_t * pucRx )
 
     /* 3. start the DMA: 7 bytes, ucTx goes out, pucRx is filled */
     SPI_StartDma( (uint8_t*)ucTx, pucRx, 7 ); /* 1. PIZZA - You order	SPI_StartDma()*/
-    xSemaphoreTake( xSpiDone, portMAX_DELAY ); /* 2. PIZZA - You sleep until the doorbell rings	xSemaphoreTake( xSpiDone, ... ) */
+    int pDres = xSemaphoreTake( xSpiDone, pdMS_TO_TICKS( timeOutMs ) ); /* 2. PIZZA - You sleep until the doorbell rings	xSemaphoreTake( xSpiDone, ... ) */
+    if( pDres == pdTRUE )
+        eStatus = IMU_OK;
+    else
+        eStatus = IMU_ERR_TIMEOUT;
 
 
     /* 5. CS high */
     SPI_Deselect(  );
-    return;
+    return eStatus;
 }
 
 /*////////////////////////////////////////////////////////////////////////////*/
@@ -549,6 +563,8 @@ static void prvStep1Task( void * pvParameters )
 /*////////////////////////////////////////////////////////////////////////////*/
 static void SpiTask( void * pvParameters )
 {
+    /* PART 1: once, at startup */
+    TickType_t xWake = xTaskGetTickCount(  );
     ( void ) pvParameters;
     SIM_TraceClear();
     uint8_t spi_byte = imu_spi_read_reg( IMU_REG_WHO_AM_I );
@@ -563,16 +579,39 @@ static void SpiTask( void * pvParameters )
     printf( "after  = %02x\r\n", ( unsigned int ) imu_spi_read_reg( IMU_REG_PWR_MGMT_1 ) );
     SIM_TracePrint();
 
-    if( true == bAwake ) {
-        printf( "IMU is awake (from SPI)\r\n" );
-        uint8_t ucDma[ 7 ] = { 0 };
-        /* PIZZA - 4. You open the door and eat	Your task uses ucDma */
-        imu_spi_read_accel_dma( ucDma );
-        int i;
-        for( i = 1; i < 7; i++ )
-            printf( "ucDma[%d] = %02x\r\n", i, ( unsigned int ) ucDma[ i ] );
-    } else
-        printf( "IMU is sleeping (from SPI)\r\n" );
+    static uint64_t counter = 0ul;
+    static uint16_t divider = 100ul;
+    ImuStatus_t eStatus;
+    uint8_t ucDma[ 7 ] = { 0 };
+    int i;
+    for( ; ; )
+    {
+        /* PART 2: every 10 ms, forever */
+        if( true == bAwake ) {
+            // printf( "IMU is awake (from SPI)\r\n" );
+            // ;
+            /* PIZZA - 4. You open the door and eat	Your task uses ucDma */
+            eStatus = imu_spi_read_accel_dma( ucDma );
+            
+            
+            if( 0 == (counter % divider ) ) {
+                if( IMU_OK == eStatus ) {
+                    for( i = 1; i < 7; i++ )
+                        printf( "ucDma[%d] = %02x\r\n", i, ( unsigned int ) ucDma[ i ] );
+                    printf( "\r\n" );
+                } else {
+                    printf( "DMA timeout\r\n" );
+                }
+            }
+            
+        } else {
+            printf( "IMU is sleeping (from SPI)\r\n" );
+        }
+        counter = counter + 1;
+        vTaskDelayUntil( &xWake, pdMS_TO_TICKS( 10 ) );
+    }
+
+
     vTaskDelete( NULL );
 }
 
